@@ -220,10 +220,12 @@ public:
 protected:
 
 	double (Kernel::*kernel_function)(int i, int j) const;
+	void fill_Q_column(int i, int start, int len, Qfloat *data, const schar *y_sign, bool use_omp) const;
 
 private:
 	const svm_node **x;
 	double *x_square;
+	double *dense_buf;
 
 	// svm_parameter
 	const int kernel_type;
@@ -280,19 +282,147 @@ Kernel::Kernel(int l, svm_node * const * x_, const svm_parameter& param)
 	clone(x,x_,l);
 
 	if(kernel_type == RBF)
-	{
 		x_square = new double[l];
-		for(int i=0;i<l;i++)
-			x_square[i] = dot(x[i],x[i]);
-	}
 	else
 		x_square = 0;
+
+	dense_buf = 0;
+	if(kernel_type != PRECOMPUTED)
+	{
+		const int MAX_DENSE_INDEX = 65536;
+		int max_idx = -1;
+		bool can_scatter = (l >= 4);
+		for(int i=0;i<l;i++)
+		{
+			double sum = 0;
+			int prev = -1;
+			for(const svm_node *p = x[i]; p->index != -1; ++p)
+			{
+				int idx = p->index;
+				double v = p->value;
+				if(kernel_type == RBF)
+					sum += v * v;
+				if(can_scatter)
+				{
+					if(idx <= prev || idx >= MAX_DENSE_INDEX || !(v >= -DBL_MAX && v <= DBL_MAX))
+						can_scatter = false;
+					else
+					{
+						prev = idx;
+						if(idx > max_idx)
+							max_idx = idx;
+					}
+				}
+			}
+			if(kernel_type == RBF)
+				x_square[i] = sum;
+			else if(!can_scatter)
+				break;
+		}
+		if(can_scatter && max_idx >= 0 && (size_t)max_idx <= (size_t)l * 64)
+		{
+			size_t nbuf = (size_t)max_idx + 1;
+			dense_buf = new double[nbuf];
+			for(size_t k=0;k<nbuf;k++)
+				dense_buf[k] = 0.0;
+		}
+	}
 }
 
 Kernel::~Kernel()
 {
 	delete[] x;
 	delete[] x_square;
+	delete[] dense_buf;
+}
+
+static inline double dot_dense(const double *buf, const svm_node *py)
+{
+	double sum = 0.0;
+	for(; py->index != -1; ++py)
+		sum += buf[py->index] * py->value;
+	return sum;
+}
+
+void Kernel::fill_Q_column(int i, int start, int len, Qfloat *data, const schar *y_sign, bool use_omp) const
+{
+	int j;
+	if(dense_buf != 0 && kernel_type != PRECOMPUTED && len - start >= 4)
+	{
+		for(const svm_node *px = x[i]; px->index != -1; ++px)
+			dense_buf[px->index] = px->value;
+
+		const double *buf = dense_buf;
+		const svm_node * const *xs = x;
+		const double xsq_i = (kernel_type == RBF) ? x_square[i] : 0.0;
+		const double *xsq = x_square;
+		const double g = gamma;
+		const double c0 = coef0;
+		const int deg = degree;
+		const int ktype = kernel_type;
+		const schar yi = y_sign ? y_sign[i] : 1;
+
+		if(ktype == RBF)
+		{
+			if(y_sign != 0)
+			{
+#ifdef _OPENMP
+#pragma omp parallel for private(j) schedule(guided) if(use_omp)
+#endif
+				for(j=start;j<len;j++)
+					data[j] = (Qfloat)(yi * y_sign[j] * exp(-g*(xsq_i + xsq[j] - 2*dot_dense(buf, xs[j]))));
+			}
+			else
+			{
+#ifdef _OPENMP
+#pragma omp parallel for private(j) schedule(guided) if(use_omp)
+#endif
+				for(j=start;j<len;j++)
+					data[j] = (Qfloat)exp(-g*(xsq_i + xsq[j] - 2*dot_dense(buf, xs[j])));
+			}
+		}
+		else
+		{
+#ifdef _OPENMP
+#pragma omp parallel for private(j) schedule(guided) if(use_omp)
+#endif
+			for(j=start;j<len;j++)
+			{
+				double sum = dot_dense(buf, xs[j]);
+				double kv;
+				if(ktype == LINEAR)
+					kv = sum;
+				else if(ktype == POLY)
+					kv = powi(g*sum + c0, deg);
+				else
+					kv = tanh(g*sum + c0);
+				data[j] = (Qfloat)(y_sign ? (yi * y_sign[j] * kv) : kv);
+			}
+		}
+
+		for(const svm_node *px = x[i]; px->index != -1; ++px)
+			dense_buf[px->index] = 0.0;
+		(void)use_omp;
+		return;
+	}
+
+	if(y_sign != 0)
+	{
+#ifdef _OPENMP
+#pragma omp parallel for private(j) schedule(guided) if(use_omp)
+#endif
+		for(j=start;j<len;j++)
+			data[j] = (Qfloat)(y_sign[i]*y_sign[j]*(this->*kernel_function)(i,j));
+	}
+	else
+	{
+#ifdef _OPENMP
+#pragma omp parallel for private(j) schedule(guided) if(use_omp)
+#endif
+		for(j=start;j<len;j++)
+			data[j] = (Qfloat)(this->*kernel_function)(i,j);
+	}
+	(void)use_omp;
 }
 
 double Kernel::dot(const svm_node *px, const svm_node *py)
@@ -1283,15 +1413,9 @@ public:
 	Qfloat *get_Q(int i, int len) const
 	{
 		Qfloat *data;
-		int start, j;
+		int start;
 		if((start = cache->get_data(i,&data,len)) < len)
-		{
-#ifdef _OPENMP
-#pragma omp parallel for private(j) schedule(guided)
-#endif
-			for(j=start;j<len;j++)
-				data[j] = (Qfloat)(y[i]*y[j]*(this->*kernel_function)(i,j));
-		}
+			fill_Q_column(i, start, len, data, y, true);
 		return data;
 	}
 
@@ -1335,12 +1459,9 @@ public:
 	Qfloat *get_Q(int i, int len) const
 	{
 		Qfloat *data;
-		int start, j;
+		int start;
 		if((start = cache->get_data(i,&data,len)) < len)
-		{
-			for(j=start;j<len;j++)
-				data[j] = (Qfloat)(this->*kernel_function)(i,j);
-		}
+			fill_Q_column(i, start, len, data, 0, false);
 		return data;
 	}
 
@@ -1403,13 +1524,7 @@ public:
 		Qfloat *data;
 		int j, real_i = index[i];
 		if(cache->get_data(real_i,&data,l) < l)
-		{
-#ifdef _OPENMP
-#pragma omp parallel for private(j) schedule(guided)
-#endif
-			for(j=0;j<l;j++)
-				data[j] = (Qfloat)(this->*kernel_function)(real_i,j);
-		}
+			fill_Q_column(real_i, 0, l, data, 0, true);
 
 		// reorder and copy
 		Qfloat *buf = buffer[next_buffer];
